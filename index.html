@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Spraak naar tekst</title>
+<style>
+  :root { --bg:#f7f6f3; --card:#fff; --ink:#1c1c1a; --muted:#6b6a65; --line:#e3e1db; --accent:#1f5eff; --rec:#d93025; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#141413; --card:#1e1e1c; --ink:#eeede9; --muted:#9a9890; --line:#33322e; --accent:#6b93ff; --rec:#ff6b5e; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 -apple-system, system-ui, sans-serif; }
+  main { max-width:640px; margin:0 auto; padding:32px 16px; }
+  h1 { font-size:24px; margin:0 0 4px; }
+  p.sub { color:var(--muted); margin:0 0 24px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; margin-bottom:16px; }
+  label { font-size:14px; color:var(--muted); display:block; margin-bottom:6px; }
+  select, button, textarea { font:inherit; color:inherit; }
+  select { width:100%; padding:10px; border:1px solid var(--line); border-radius:8px; background:var(--card); }
+  .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-top:12px; }
+  button { padding:10px 18px; border-radius:999px; border:1px solid var(--line); background:var(--card); cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.rec { background:var(--rec); border-color:var(--rec); color:#fff; }
+  button:disabled { opacity:.45; cursor:default; }
+  #status { font-size:14px; color:var(--muted); min-height:21px; }
+  .bar { height:6px; background:var(--line); border-radius:3px; overflow:hidden; margin-top:10px; }
+  .bar > div { height:100%; width:0; background:var(--accent); transition:width .2s; }
+  textarea { width:100%; min-height:160px; padding:12px; border:1px solid var(--line); border-radius:8px; background:var(--bg); resize:vertical; }
+  .meta { font-size:13px; color:var(--muted); margin-top:8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Spraak naar tekst</h1>
+  <p class="sub">Proef voor het platform. Whisper draait op dit apparaat. De audio gaat nergens heen.</p>
+
+  <div class="card">
+    <label for="model">Model</label>
+    <select id="model">
+      <option value="onnx-community/whisper-base">Base, ongeveer 80 MB, snel</option>
+      <option value="onnx-community/whisper-small" selected>Small, ongeveer 250 MB, beter Nederlands</option>
+    </select>
+    <div class="row">
+      <button id="load" class="primary">Model laden</button>
+      <span id="device" class="meta"></span>
+    </div>
+    <div class="bar"><div id="progress"></div></div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-top:0">
+      <button id="rec" disabled>Opnemen</button>
+      <label style="margin:0"><input id="file" type="file" accept="audio/*" disabled> of kies een audiobestand</label>
+    </div>
+    <p id="status">Laad eerst het model.</p>
+    <textarea id="out" placeholder="Hier verschijnt de tekst."></textarea>
+    <div id="meta" class="meta"></div>
+  </div>
+</main>
+
+<script>
+const workerCode = `
+import { pipeline } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.2';
+let asr = null;
+self.onmessage = async (e) => {
+  const { type, model, device, audio } = e.data;
+  try {
+    if (type === 'load') {
+      const t = performance.now();
+      asr = await pipeline('automatic-speech-recognition', model, {
+        device,
+        dtype: device === 'webgpu' ? { encoder_model: 'fp32', decoder_model_merged: 'q4' } : 'q8',
+        progress_callback: (p) => self.postMessage({ type: 'progress', p }),
+      });
+      self.postMessage({ type: 'ready', ms: performance.now() - t });
+    } else if (type === 'run') {
+      const t = performance.now();
+      const out = await asr(audio, { language: 'dutch', task: 'transcribe', chunk_length_s: 30, stride_length_s: 5 });
+      self.postMessage({ type: 'result', text: out.text.trim(), ms: performance.now() - t });
+    }
+  } catch (err) {
+    self.postMessage({ type: 'error', msg: String((err && err.message) || err) });
+  }
+};`;
+const worker = new Worker(URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' })), { type: 'module' });
+
+const $ = (id) => document.getElementById(id);
+const status = (t) => { $('status').textContent = t; };
+let device = 'wasm', audioSeconds = 0, recorder = null, chunks = [];
+const files = {};
+
+(async () => {
+  try { if (navigator.gpu && await navigator.gpu.requestAdapter()) device = 'webgpu'; } catch {}
+  $('device').textContent = device === 'webgpu' ? 'Draait op de grafische kaart (WebGPU)' : 'Draait op de processor (geen WebGPU)';
+})();
+
+worker.onmessage = (e) => {
+  const m = e.data;
+  if (m.type === 'progress' && m.p.status === 'progress' && m.p.total) {
+    files[m.p.file] = [m.p.loaded, m.p.total];
+    const v = Object.values(files), l = v.reduce((a, x) => a + x[0], 0), t = v.reduce((a, x) => a + x[1], 0);
+    $('progress').style.width = (100 * l / t).toFixed(0) + '%';
+    status('Model downloaden: ' + (l / 1e6).toFixed(0) + ' van ' + (t / 1e6).toFixed(0) + ' MB');
+  } else if (m.type === 'ready') {
+    $('progress').style.width = '100%';
+    status('Model klaar in ' + (m.ms / 1000).toFixed(1) + ' s. Druk op Opnemen en praat.');
+    $('rec').disabled = false; $('file').disabled = false; $('rec').classList.add('primary');
+  } else if (m.type === 'result') {
+    $('out').value = m.text;
+    $('meta').textContent = audioSeconds.toFixed(1) + ' s audio omgezet in ' + (m.ms / 1000).toFixed(1) + ' s';
+    status('Klaar.'); $('rec').disabled = false;
+    window.lastResult = { text: m.text, ms: m.ms, audioSeconds };
+  } else if (m.type === 'error') {
+    status('Fout: ' + m.msg); $('load').disabled = false; $('rec').disabled = false;
+    window.lastResult = { error: m.msg };
+  }
+};
+
+$('load').onclick = () => {
+  $('load').disabled = true; $('model').disabled = true;
+  status('Model laden…');
+  worker.postMessage({ type: 'load', model: $('model').value, device });
+};
+
+// Turns any audio (recording or file) into 16 kHz mono, the format Whisper expects.
+async function toPcm(blob) {
+  const ctx = new AudioContext({ sampleRate: 16000 });
+  const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+  ctx.close();
+  const pcm = new Float32Array(buf.length);
+  for (let c = 0; c < buf.numberOfChannels; c++) {
+    const d = buf.getChannelData(c);
+    for (let i = 0; i < d.length; i++) pcm[i] += d[i] / buf.numberOfChannels;
+  }
+  audioSeconds = buf.duration;
+  return pcm;
+}
+
+async function transcribe(blob) {
+  status('Omzetten naar tekst…'); $('rec').disabled = true;
+  const pcm = await toPcm(blob);
+  worker.postMessage({ type: 'run', audio: pcm }, [pcm.buffer]);
+}
+window.transcribe = transcribe;
+
+$('rec').onclick = async () => {
+  if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch { status('Geen toegang tot de microfoon.'); return; }
+  chunks = [];
+  recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = (e) => chunks.push(e.data);
+  recorder.onstop = () => {
+    stream.getTracks().forEach((t) => t.stop());
+    $('rec').textContent = 'Opnemen'; $('rec').classList.remove('rec'); $('rec').classList.add('primary');
+    transcribe(new Blob(chunks, { type: recorder.mimeType }));
+  };
+  recorder.start();
+  $('rec').textContent = 'Stop'; $('rec').classList.remove('primary'); $('rec').classList.add('rec');
+  status('Aan het opnemen… druk op Stop als je klaar bent.');
+};
+
+$('file').onchange = (e) => { if (e.target.files[0]) transcribe(e.target.files[0]); };
+</script>
+</body>
+</html>
