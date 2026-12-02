@@ -36,8 +36,14 @@
   <div class="card">
     <label for="model">Model</label>
     <select id="model">
-      <option value="onnx-community/whisper-base">Base, ongeveer 80 MB, snel</option>
-      <option value="onnx-community/whisper-small" selected>Small, ongeveer 250 MB, beter Nederlands</option>
+      <option value="onnx-community/whisper-base">Base, ongeveer 210 MB, snel</option>
+      <option value="onnx-community/whisper-small" selected>Small, ongeveer 590 MB, nauwkeuriger</option>
+    </select>
+    <label for="lang" style="margin-top:12px">Taal</label>
+    <select id="lang">
+      <option value="" selected>Automatisch herkennen</option>
+      <option value="dutch">Nederlands</option>
+      <option value="english">Engels</option>
     </select>
     <div class="row">
       <button id="load" class="primary">Model laden</button>
@@ -59,10 +65,26 @@
 
 <script>
 const workerCode = `
-import { pipeline } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.2';
+import { pipeline, Tensor } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.2';
 let asr = null;
+const LANGS = { dutch: '<|nl|>', english: '<|en|>' };
+// Language detection: one decoder step after the start token, then compare
+// the model's scores for the Dutch and English language tokens.
+async function detectLanguage(audio) {
+  const { input_features } = await asr.processor(audio.slice(0, 16000 * 30));
+  const id = (tok) => asr.tokenizer.model.tokens_to_ids.get(tok);
+  const sot = id('<|startoftranscript|>');
+  const decoder_input_ids = new Tensor('int64', BigInt64Array.from([BigInt(sot)]), [1, 1]);
+  const { logits } = await asr.model({ input_features, decoder_input_ids });
+  const row = logits.data.slice(logits.data.length - logits.dims.at(-1));
+  let best = 'dutch', bestScore = -Infinity;
+  for (const [name, tok] of Object.entries(LANGS)) {
+    if (row[id(tok)] > bestScore) { bestScore = row[id(tok)]; best = name; }
+  }
+  return best;
+}
 self.onmessage = async (e) => {
-  const { type, model, device, audio } = e.data;
+  const { type, model, device, audio, language } = e.data;
   try {
     if (type === 'load') {
       const t = performance.now();
@@ -74,8 +96,9 @@ self.onmessage = async (e) => {
       self.postMessage({ type: 'ready', ms: performance.now() - t });
     } else if (type === 'run') {
       const t = performance.now();
-      const out = await asr(audio, { language: 'dutch', task: 'transcribe', chunk_length_s: 30, stride_length_s: 5 });
-      self.postMessage({ type: 'result', text: out.text.trim(), ms: performance.now() - t });
+      const lang = language || await detectLanguage(audio);
+      const out = await asr(audio, { language: lang, task: 'transcribe', chunk_length_s: 30, stride_length_s: 5 });
+      self.postMessage({ type: 'result', text: out.text.trim(), lang, detected: !language, ms: performance.now() - t });
     }
   } catch (err) {
     self.postMessage({ type: 'error', msg: String((err && err.message) || err) });
@@ -106,9 +129,9 @@ worker.onmessage = (e) => {
     $('rec').disabled = false; $('file').disabled = false; $('rec').classList.add('primary');
   } else if (m.type === 'result') {
     $('out').value = m.text;
-    $('meta').textContent = audioSeconds.toFixed(1) + ' s audio omgezet in ' + (m.ms / 1000).toFixed(1) + ' s';
+    $('meta').textContent = (m.lang === 'english' ? 'Engels' : 'Nederlands') + (m.detected ? ' (herkend)' : '') + ' · ' + audioSeconds.toFixed(1) + ' s audio omgezet in ' + (m.ms / 1000).toFixed(1) + ' s';
     status('Klaar.'); $('rec').disabled = false;
-    window.lastResult = { text: m.text, ms: m.ms, audioSeconds };
+    window.lastResult = { text: m.text, lang: m.lang, ms: m.ms, audioSeconds };
   } else if (m.type === 'error') {
     status('Fout: ' + m.msg); $('load').disabled = false; $('rec').disabled = false;
     window.lastResult = { error: m.msg };
@@ -138,7 +161,7 @@ async function toPcm(blob) {
 async function transcribe(blob) {
   status('Omzetten naar tekst…'); $('rec').disabled = true;
   const pcm = await toPcm(blob);
-  worker.postMessage({ type: 'run', audio: pcm }, [pcm.buffer]);
+  worker.postMessage({ type: 'run', audio: pcm, language: $('lang').value }, [pcm.buffer]);
 }
 window.transcribe = transcribe;
 
